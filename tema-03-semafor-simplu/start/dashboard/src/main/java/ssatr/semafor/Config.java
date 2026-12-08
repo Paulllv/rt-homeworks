@@ -4,7 +4,7 @@ package ssatr.semafor;
  * Setările dashboard-ului și numele topic-urilor MQTT.
  *
  * Brokerul este partajat de toți studenții. Înlocuiți STUDENT cu numele vostru
- * (fără spații sau diacritice), identic cu STUDENT din config.h al plăcii.
+ * (fără spații sau diacritice), identic cu Config.STUDENT din dashboard.
  */
 public class Config {
 

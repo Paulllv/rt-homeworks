@@ -1,114 +1,103 @@
-# Tema 04 – Tracker personal de autobuz pe ESP32-C3
+# Rezolvare Tema 04 - Tracker personal de autobuz pe ESP32-C3
 
-**Tehnologii:** ESP32-C3 Super Mini, Arduino IDE, FreeRTOS, MQTT, RabbitMQ, Java 17+
-**Termen de predare:** _de stabilit_
+Proiectul urmareste in timp real pozitia autobuzelor CTP Cluj pentru o linie si o statie alese de utilizator. Aplicatia Java calculeaza distanta pana la statie si trimite starea pe MQTT catre o placa ESP32-C3, care semnalizeaza apropierea autobuzului prin LED si permite confirmarea urcarii din butonul BOOT.
 
-## Obiective
-
-După rezolvarea temei, veți putea să:
-
-- consumați un flux de date reale dintr-un **exchange fanout RabbitMQ**;
-- legați două sisteme de mesagerie: **RabbitMQ** pe partea de server și **MQTT** spre dispozitiv;
-- proiectați singuri taskurile **FreeRTOS** ale unui dispozitiv și să le justificați alegerea;
-- descrieți arhitectura unui sistem construit de voi, cu o diagramă.
-
-## Problema
-
-Construiți un **tracker personal de autobuz**: o placă ESP32-C3 care îl ajută pe utilizator să urmărească autobuzul dorit, cât de aproape este de stația lui și când trebuie să plece spre ea.
-
-Ce face utilizatorul:
-
-1. Alege într-o aplicație Java **linia** și **stația** pe care vrea să le urmărească.
-2. Urmărește pe LED-ul plăcii cât de aproape este autobuzul.
-3. Când urcă în autobuz, confirmă din butonul **BOOT**.
-
-Datele sunt reale: pozițiile vehiculelor CTP Cluj, actualizate cam la 20 de secunde.
-
-> **Notă:** Enunțul acestei teme este **deliberat sumar**. Spre deosebire de temele anterioare, nu primiți un proiect de start și nici o specificație detaliată. Funcționalitatea concretă a tracker-ului o propuneți voi: ce vede utilizatorul, ce înseamnă LED-ul și butonul, ce calculează aplicația și ce calculează placa, cum arată mesajele și cum împărțiți aplicația de pe placă în taskuri. Descrieți ce ați ales și de ce în documentația soluției.
+## 1. Arhitectura sistemului
 
 ```mermaid
 flowchart LR
-    L["CTP Cluj live<br/>(serverul cursului)"]
-    R(("RabbitMQ<br/>control.aut.utcluj.ro:11156"))
-    J["Aplicația Java<br/>(voi)"]
-    B(("Broker MQTT<br/>control.aut.utcluj.ro:11188"))
-    E["ESP32-C3 Super Mini<br/>(voi)"]
+    CTP["CTP Cluj live"]
+    RMQ(("RabbitMQ<br/>control.aut.utcluj.ro:11156<br/>exchange: cluj.vehicles"))
+    JAVA["Aplicatia Java<br/>(BusTrackerApp)"]
+    MQTT(("Broker MQTT<br/>control.aut.utcluj.ro:11188"))
+    ESP["ESP32-C3 Super Mini<br/>(FreeRTOS)"]
 
-    L -- "exchange cluj.vehicles" --> R
-    R -- "poziții vehicule" --> J
-    L -- "API REST: linii, stații" --> J
-    J <--> B
-    B <--> E
+    CTP -- "JSON vehicule (fanout)" --> RMQ
+    RMQ -- "coada: ssatr-ia-Veres-Paul-Gabriel" --> JAVA
+    CTP -- "REST API: /api/lines, /api/line" --> JAVA
+    JAVA -- "ssatr/Veres-Paul-Gabriel/devices/esp32-21cc70/commands" --> MQTT
+    MQTT --> ESP
+    ESP -- "ssatr/Veres-Paul-Gabriel/devices/esp32-21cc70/events" --> MQTT
+    MQTT --> JAVA
 ```
 
-## Sursa de date
+### Ce face fiecare componenta
 
-Aplicația **CTP Cluj live** rulează pe serverul cursului și publică pozițiile vehiculelor în timp real. Harta este la <https://control.aut.utcluj.ro/publictransport/>.
+- Aplicatia Java (aplicatie-java):
+    - Ia liniile, sensurile si lista de statii din API-ul REST CTP (/api/lines si /api/line?route_id=N).
+    - Primeste pozitiile vehiculelor din RabbitMQ folosind o coada proprie (ssatr-ia-Veres-Paul-Gabriel) legata la exchange-ul fanout cluj.vehicles, ca sa nu imparta mesajele cu alti colegi.
+    - Filtreaza vehiculele dupa linia si sensul ales si ignora pozitiile mai vechi de 120 s (pentru a nu folosi date ramase blocate).
+    - Calculeaza distanta pe linia poligonala a statiilor (proiecteaza autobuzul pe cel mai apropiat segment al traseului si aduna distantele Haversine pe segmentele ramase pana la statia aleasa). Vehiculele care au trecut deja de statie sunt ignorate.
+    - Alege cel mai apropiat autobuz si trimite pe MQTT, din 5 in 5 secunde, starea corespunzatoare (ARRIVING, APPROACHING, FAR sau NO_BUS).
 
-**Cheia API și contul RabbitMQ le primiți la laborator. Nu le urcați pe GitHub.**
+- Placa ESP32-C3 (esp32_tracker) se ocupa doar de interactiunea cu utilizatorul si sincronizarea locala:
+    - Primeste starea gata calculata pe MQTT (astfel nu incarca microcontrolerul cu JSON-uri mari sau calcule GPS).
+    - Controleaza LED-ul in functie de stare, citeste butonul BOOT prin intrerupere si are un watchdog de 60 sec. ca sa treaca singura in NO_BUS daca se intrerupe conexiunea sau nu mai vin date.
 
-| Ce | Unde | Observații |
-|----|------|------------|
-| pozițiile vehiculelor | RabbitMQ: brokerul `control.aut.utcluj.ro`, portul `11156`, exchange-ul `cluj.vehicles` (`fanout`, nedurabil) | vă creați propria coadă și o legați de exchange; fiecare mesaj este un vehicul, în JSON, cu linia, poziția, viteza și momentul raportării |
-| liniile | API REST: `https://control.aut.utcluj.ro/publictransport/api/lines` | cheia în headerul `X-API-Key` |
-| traseul și stațiile unei linii | API REST: `/api/line?route_id=N` | la fel |
+## 2. Mesajele MQTT
 
-**Nu consumați din coada `ctp.cluj.vehicles`**: este comună, iar dacă mai mulți colegi citesc din ea în același timp, își împart mesajele și niciunul nu vede toată flota.
+Conexiunea se face pe brokerul control.aut.utcluj.ro:11188 (QoS 1), sub prefixul ssatr/Veres-Paul-Gabriel/devices/esp32-21cc70/.
 
-Datele reale au imperfecțiuni: poziții vechi, câmpuri lipsă, vehicule care dispar.
+- Java -> ESP32 (.../commands): BUS;STARE;DIST_M;LINIE;VEHICUL
+    - Exemple: BUS;FAR;2888;5;325, BUS;APPROACHING;1398;5;330, BUS;NO_BUS;0;4S;-
+    - Stari posibile:
+        - IDLE - urmarire oprita (trimis cand utilizatorul apasa ENTER in consola)
+        - NO_BUS - nu exista niciun autobuz activ raportat inaintea statiei in ultimele 120 s
+        - FAR - distanta > 1500 m
+        - APPROACHING - distanta intre 500 m si 1500 m
+        - ARRIVING - distanta < 500 m
+- ESP32 -> Java (.../events): BOARDED;DEVICE_ID;EPOCH_MS
+    - Exemplu: BOARDED;esp32-21cc70;1798646608979
+    - La primirea acestui mesaj, aplicatia Java afiseaza confirmarea si opreste publicarea actualizarilor.
 
-Pentru o descriere completă a aplicației **CTP Cluj live** există [ghidul de integrare](docs/ghid-integrare.md): toate endpoint-urile API-ului REST, toate destinațiile RabbitMQ (inclusiv parcările), câmpurile mesajelor și exemple Java de conectare. **Ghidul nu este necesar pentru rezolvarea temei**: ce vă trebuie este în tabelul de mai sus. A fost adăugat pentru a evidenția toate capabilitățile aplicației; oricare dintre aceste API-uri poate fi folosit, dar nu este obligatoriu.
+## 3. Semnificatia LED-ului si a butonului BOOT
 
-## Resurse puse la dispoziție
+Am legat logica direct pe pinii placii ESP32-C3 Super Mini: LED-ul este pe GPIO 8 (activ-LOW, deci LOW il aprinde si HIGH il stinge), iar butonul BOOT este pe GPIO 9 (INPUT_PULLUP, citit pe front FALLING).
 
-- **RabbitMQ în Java:** [demo-rabbitmq](https://github.com/automatica-cluj/curs-ssatr-ia-v5/tree/main/exemple_curs/demo-rabbitmq), din exemplele cursului: un producător și doi consumatori pe un exchange fanout. Exemplul pornește un RabbitMQ local în Docker; pentru temă vă conectați la brokerul cursului.
-- **MQTT în Java:** [`exemple/02-mqtt/`](../tema-01-iot-mqtt/exemple/02-mqtt/) din tema 01.
-- **MQTT și taskuri pe ESP32-C3:** temele [02](../tema-02-esp32-mqtt/) și [03](../tema-03-semafor-simplu/). Partea de comunicație din scheletele lor (`connection.h`, `connection.cpp`: Wi-Fi, ora prin SNTP, MQTT) o puteți refolosi.
-- **Exemple FreeRTOS:** [rt-labs-esp32c3](https://github.com/automatica-cluj/rt-labs-esp32c3), în primul rând laboratorul 6 (`lab6-task-patterns`).
+Am ales sa folosesc LED-ul ca indicator rapid de distanta, fara sa ma uit mereu in consola:
+- Cand e stins (IDLE sau NO_BUS), nu urmaresc niciun autobuz sau nu apare niciunul activ inaintea statiei.
+- La FAR (peste 1500 m), da un impuls scurt de 100 ms la fiecare 2 s, ca sa stiu ca linia e vie dar mai am de asteptat.
+- La APPROACHING (500-1500 m), clipeste egal (250 ms aprins / 250 ms stins) - semnalul ca e momentul sa plec spre statie.
+- La ARRIVING (sub 500 m), clipeste repede (100 ms aprins / 100 ms stins), pentru ca autobuzul intra imediat.
+- Cand confirm urcarea (BOARDED), LED-ul ramane aprins continuu 3 s (timp in care blochez suprascrierea din MQTT ca sa vad clar confirmarea), apoi revine la IDLE.
 
-## Cerințe
+Pentru butonul BOOT: cand urc in autobuz, apas scurt pe el, placa trece in BOARDED si trimite BOARDED;esp32-21cc70;epoch_ms pe topicul events, iar aplicatia Java opreste urmarirea.
 
-### 1. Aplicația Java
+## 4. Taskurile FreeRTOS de pe ESP32-C3
 
-- Utilizatorul alege linia și stația din datele reale.
-- Pozițiile vehiculelor se iau din **RabbitMQ**, printr-o coadă proprie legată de `cluj.vehicles`.
-- Comunicarea cu placa se face prin **MQTT**, pe brokerul cursului, cu topic-urile sub `ssatr/<student>/`.
+Aplicatia de pe placa (esp32_tracker.ino) foloseste o rutina de intrerupere, 3 taskuri FreeRTOS, o coada si un mutex:
 
-### 2. Tracker-ul ESP32-C3
+- button_isr (ISR, FALLING): doar citeste tick-ul curent si trimite un ButtonEvent in coada button_queue prin xQueueSendFromISR. Nu face publicare MQTT sau operatii lente in intrerupere.
+- button_task (prioritate 6, stack 4096 B, event-driven): asteapta evenimente din button_queue. Are prioritatea cea mai mare ca sa reactioneze imediat la apasare. Ignora apasarile repetate la mai putin de 1000 ms (MIN_INTERARRIVAL_MS pentru debounce), trece starea in BOARDED si publica evenimentul BOARDED;... pe MQTT.
+- led_task (prioritate 4, stack 4096 B, periodic la 50 ms cu xTaskDelayUntil): actualizeaza LED-ul in functie de starea curenta si reseteaza BOARDED in IDLE dupa 3000 ms. Perioada de 50 ms este suficient de mica incat si clipirea rapida de 100 ms sa fie stabila.
+- watchdog_task (prioritate 3, stack 4096 B, periodic la 1000 ms cu xTaskDelayUntil): verifica daca in starile active (FAR, APPROACHING, ARRIVING) au trecut mai mult de 60 s de la ultimul mesaj MQTT. Daca da, trece starea in NO_BUS.
+- Sincronizare: structura globala g_data este protejata cu state_mutex, pentru ca este accesata atat de cele 3 taskuri, cat si din callback-ul MQTT command_received.
 
-- Aplicația de pe placă este organizată în **taskuri FreeRTOS**.
-- Butonul BOOT se tratează printr-o **rutină de întrerupere**.
-- LED-ul și butonul au o semnificație clară, aleasă de voi și descrisă în documentație.
+## 5. Cum se ruleaza
 
-### 3. Funcționarea completă
+### ESP32-C3 (Arduino IDE)
 
-Sistemul trebuie să funcționeze cap-coadă: după alegerea liniei și a stației, tracker-ul urmărește o linie reală, iar confirmarea din butonul BOOT ajunge la aplicația Java.
+1. Deschide solutie/esp32_tracker/esp32_tracker.ino in Arduino IDE.
+2. Completeaza local datele Wi-Fi in config.h
+   ```cpp
+   const char* const WIFI_SSID = "YOUR_WIFI_SSID";
+   const char* const WIFI_PASSWORD = "YOUR_WIFI_PASSWORD";
+   ```
+3. Selecteaza placa ESP32C3 Dev Module si portul serial, apoi fa Upload.
+4. Deschide Serial Monitor la 115200 baud pentru a verifica conectarea la Wi-Fi, sincronizarea NTP si conectarea la MQTT.
 
-### 4. Documentația
+### Aplicatia Java (IntelliJ IDEA sau Maven)
 
-Un `README.md` care descrie soluția: arhitectura (cu o diagramă), mesajele MQTT, taskurile de pe placă, ce înseamnă LED-ul și butonul, cum se rulează.
+Credentialele se dau prin variabile de mediu:
+- Obligatorii: CTP_API_KEY, RABBIT_USER, RABBIT_PASS
+- Optionale (au valori implicite): STUDENT (Veres-Paul-Gabriel), DEVICE_ID (esp32-21cc70), RABBIT_HOST (control.aut.utcluj.ro), RABBIT_PORT (11156), RABBIT_QUEUE (ssatr-ia-Veres-Paul-Gabriel), MQTT_BROKER (tcp://control.aut.utcluj.ro:11188)
 
-## Predare
+Din IntelliJ IDEA: deschide proiectul din solutie/aplicatie-java, seteaza variabilele de mediu in configuratia de rulare pentru ssatr.tracker.BusTrackerApp (CTP_API_KEY=...;RABBIT_USER=...;RABBIT_PASS=...) si ruleaza aplicatia.
 
-Soluția se află în fork-ul vostru, în folderul `tema-04-tracker-autobuz/`:
-
+Din terminal:
+```bash
+cd tema-04-tracker-autobuz/solutie/aplicatie-java
+mvn compile exec:java -Dexec.mainClass="ssatr.tracker.BusTrackerApp"
 ```
-tema-04-tracker-autobuz/
-└── solutie/
-    ├── README.md             # documentația
-    ├── aplicatie-java/       # proiectul Maven
-    └── esp32_tracker/        # schița Arduino
-```
 
-**Nu urcați în fork cheia API, parola RabbitMQ sau parola rețelei voastre Wi-Fi.**
-
-După push, adăugați commit ID-ul soluției (`git rev-parse HEAD`) ca **comentariu** la assignment-ul temei din **Microsoft Teams** și apăsați **Turn in**. Detalii în [README-ul principal](../README.md#predare).
-
-## Bibliografie
-
-- Cursul: [2.3 Eliberare periodică](https://control.aut.utcluj.ro:8030/part-02-time/03-periodic-release/), [3.2 Modelul de task](https://control.aut.utcluj.ro:8030/part-03-scheduling/02-task-model/)
-- [RabbitMQ: Publish/Subscribe în Java](https://www.rabbitmq.com/tutorials/tutorial-three-java)
-- [rt-labs-esp32c3](https://github.com/automatica-cluj/rt-labs-esp32c3): laboratorul 6 (`lab6-task-patterns`), `docs/freertos_concepts.md`
-- [FreeRTOS: `xTaskDelayUntil`](https://www.freertos.org/Documentation/02-Kernel/04-API-references/02-Task-control/03-xTaskDelayUntil), [cozi](https://www.freertos.org/Documentation/02-Kernel/02-Kernel-features/02-Queues-mutexes-and-semaphores/01-Queues)
-- [Arduino-ESP32: GPIO și întreruperi](https://docs.espressif.com/projects/arduino-esp32/en/latest/api/gpio.html)
-- .
+La pornire introduci din consola route_id, sens si statie. Pentru oprire apesi ENTER in consola (sau butonul BOOT de pe placa pentru confirmarea urcarii).
